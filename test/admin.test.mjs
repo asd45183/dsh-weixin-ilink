@@ -11,8 +11,8 @@ const { WeixinAdmin, recordRecentSender } = await import('../src/admin.js')
 const admin = new WeixinAdmin({ config: { allowedSenders: [], allowFirstContact: false, groupChatEnabled: false, mediaEnabled: true, imageAsFile: true, typingIndicator: true, proactiveEnabled: false, groupReplyWhen: 'mention', permissionPreset: 'workspace-write', workspace: '' } })
 
 test('保存白名单与开关并写入 0600 覆盖文件', () => {
-  const state = admin.save({ allowedSenders: ['wxid_abc12345', 'o9cq803lly72mVhVU3Ts_bz2w2W0@im.wechat'], allowFirstContact: true, groupReplyWhen: 'all' })
-  assert.deepEqual(state.settings.allowedSenders, ['wxid_abc12345', 'o9cq803lly72mVhVU3Ts_bz2w2W0@im.wechat'])
+  const state = admin.save({ allowedSenders: ['wxid_abc12345', 'wxid_owner_0001@im.wechat'], allowFirstContact: true, groupReplyWhen: 'all' })
+  assert.deepEqual(state.settings.allowedSenders, ['wxid_abc12345', 'wxid_owner_0001@im.wechat'])
   assert.equal(state.settings.groupReplyWhen, 'all')
   const file = path.join(root, 'settings.json')
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
