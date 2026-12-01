@@ -17,6 +17,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { sendMessage, sendItemMessage } from './transport/ilink.js'
+import { rememberOutbound } from './message-cache.js'
 
 /**
  * iLink answers `-2 / prepare failed` (or `unknown error`) when the session has
@@ -142,9 +143,10 @@ export async function sendReply({ baseUrl, token, to, text, contextToken, maxLen
   let sent = 0
   for (const chunk of chunks) {
     let resp
+    const clientId = randomUUID()
     try {
       resp = await sendWithStaleRetry(
-        (token0) => sendMessage({ baseUrl, token, to, text: chunk, ...(token0 === undefined ? {} : { contextToken: token0 }), clientId: randomUUID() }),
+        (token0) => sendMessage({ baseUrl, token, to, text: chunk, ...(token0 === undefined ? {} : { contextToken: token0 }), clientId }),
         contextToken, warn, to)
     } catch (error) {
       warn?.(`send to ${safeId(to)} failed: ${String(error)}`)
@@ -156,6 +158,12 @@ export async function sendReply({ baseUrl, token, to, text, contextToken, maxLen
       warn?.(`send to ${safeId(to)} ret=${ret} errcode=${errcode} errmsg=${resp?.errmsg ?? ''}`)
       return { sent, error: `ret=${ret} errcode=${errcode}` }
     }
+    // The server does not echo bot messages back through getUpdates, so this is
+    // the only record of what the user can quote later. Remember our own client
+    // id and whatever id the response hands back.
+    rememberOutbound(clientId, chunk)
+    const serverId = String(resp?.msg_id ?? resp?.message_id ?? resp?.client_id ?? '').trim()
+    if (serverId !== '') rememberOutbound(serverId, chunk)
     sent += 1
   }
   return { sent }
@@ -209,12 +217,19 @@ export async function sendMediaFiles({ baseUrl, token, cdnBaseUrl, to, paths, co
         plaintextSize: uploaded.plaintextSize,
         forceFile: imageAsFile,
       })
+      const clientId = randomUUID()
       const resp = await sendWithStaleRetry(
-        (token0) => sendItemMessage({ baseUrl, token, to, item, ...(token0 === undefined ? {} : { contextToken: token0 }), clientId: randomUUID() }),
+        (token0) => sendItemMessage({ baseUrl, token, to, item, ...(token0 === undefined ? {} : { contextToken: token0 }), clientId }),
         contextToken, warn, to)
       const ret = resp?.ret ?? 0
       const errcode = resp?.errcode ?? 0
       if (ret !== 0 || errcode !== 0) throw new Error(`ret=${ret} errcode=${errcode} errmsg=${resp?.errmsg ?? ''}`)
+      // Keep the local file: quoting this picture later re-sends it from disk,
+      // which survives the CDN reference expiring.
+      const kind = String(mime).startsWith('image/') ? 'image' : 'file'
+      rememberOutbound(clientId, '', { kind, path: file })
+      const serverId = String(resp?.msg_id ?? resp?.message_id ?? resp?.client_id ?? '').trim()
+      if (serverId !== '') rememberOutbound(serverId, '', { kind, path: file })
       sent += 1
     } catch (error) {
       warn?.(`media send ${file} failed: ${String(error)}`)

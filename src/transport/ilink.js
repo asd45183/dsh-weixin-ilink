@@ -312,7 +312,7 @@ export function isSessionExpired(resp, ret, errcode) {
  *   VOICE → voice_item.media + voice_item.text (voice-to-text shortcut)
  *   VIDEO → video_item.media
  */
-function mediaFromItem(item) {
+export function mediaFromItem(item) {
   const type = item?.type
   if (type !== ITEM_IMAGE && type !== ITEM_FILE && type !== ITEM_VOICE && type !== ITEM_VIDEO) return null
   const key = type === ITEM_IMAGE ? 'image_item' : type === ITEM_FILE ? 'file_item' : type === ITEM_VOICE ? 'voice_item' : 'video_item'
@@ -336,18 +336,57 @@ function mediaFromItem(item) {
 }
 
 /**
+ * Pull the quoted (引用) message out of one item entry, or null when the item
+ * carries no reference. Wire shape is `MessageItem.ref_msg` (a RefMessage):
+ *   title        — the client's own summary line
+ *   message_item — the quoted MessageItem. The server may replay only an empty
+ *                  shell (type 0 plus ids), so every field is optional.
+ * Text is read from whichever level carries it, and nothing here throws on a
+ * shape the client did not document.
+ */
+function quoteFromItem(item) {
+  const ref = item?.ref_msg
+  if (ref === null || typeof ref !== 'object') return null
+  if (!('title' in ref) && !('message_item' in ref) && !('msg_id' in ref)) return null
+  const inner = ref.message_item !== null && typeof ref.message_item === 'object' ? ref.message_item : {}
+  const type = Number(inner.type ?? 0)
+  const kind = type === ITEM_TEXT
+    ? 'text'
+    : type === ITEM_IMAGE
+      ? 'image'
+      : type === ITEM_VOICE
+        ? 'voice'
+        : type === ITEM_FILE
+          ? 'file'
+          : type === ITEM_VIDEO
+            ? 'video'
+            : 'unknown'
+  return {
+    kind,
+    title: String(ref.title ?? '').trim(),
+    text: String(inner.text_item?.text ?? ref.text_item?.text ?? '').trim(),
+    messageId: String(ref.msg_id ?? inner.msg_id ?? '').trim(),
+    senderId: String(inner.from_user_id ?? ref.from_user_id ?? '').trim(),
+  }
+}
+
+/**
  * Reduce one iLink inbound message to the channel's shape, or null to skip.
  * Null for bot echoes and self-messages only: media-only messages are welcome
- * (a caption is optional). Media entries carry the CDN reference + AES key; the
- * caller downloads/decrypts them (./media.js).
+ * (a caption is optional), and so is a quote whose reply text is empty.
+ * Media entries carry the CDN reference + AES key; the caller downloads and
+ * decrypts them (./media.js).
  */
 export function normalizeInbound(raw, accountId) {
   const from = String(raw?.from_user_id ?? '').trim()
   if (!from || from === accountId) return null // skip echoes + self
   const items = Array.isArray(raw?.item_list) ? raw.item_list : []
   let text = ''
+  let quote = null
   const media = []
   for (const item of items) {
+    const quoted = quoteFromItem(item)
+    if (quoted !== null && quote === null) quote = quoted
     if (item?.type === ITEM_TEXT && !text) {
       text = String(item?.text_item?.text ?? '')
       continue
@@ -355,7 +394,9 @@ export function normalizeInbound(raw, accountId) {
     const ref = mediaFromItem(item)
     if (ref) media.push(ref)
   }
-  if (!text && media.length === 0) return null
+  // A quote with no other content is still a message. Dropping it leaves the
+  // operator staring at silence, which is indistinguishable from a dead loop.
+  if (!text && media.length === 0 && quote === null) return null
   const groupId = String(raw?.group_id ?? '').trim()
   const conversationId = groupId || from
   const contextToken = String(raw?.context_token ?? '').trim()
@@ -369,6 +410,25 @@ export function normalizeInbound(raw, accountId) {
     contextToken,
     text,
     media,
+    quote,
     timestamp: raw?.create_time_ms ?? Date.now(),
   }
+}
+
+/**
+ * Debug-safe one-line shape of an inbound message: item types, sub-structure
+ * keys and the reference's shape — never the text, so it can go to a log.
+ */
+export function describeInboundShape(raw) {
+  const items = Array.isArray(raw?.item_list) ? raw.item_list : []
+  const parts = items.map((item) => {
+    const ref = item?.ref_msg
+    const refKeys = ref !== null && typeof ref === 'object' ? Object.keys(ref).sort().join('+') : '-'
+    const inner = ref?.message_item
+    const innerType = inner === null || typeof inner !== 'object' ? '-' : String(inner.type ?? '?')
+    const innerKeys = inner !== null && typeof inner === 'object' ? Object.keys(inner).sort().join('+') : '-'
+    const itemKeys = item !== null && typeof item === 'object' ? Object.keys(item).sort().join('+') : '-'
+    return `type=${String(item?.type ?? '?')},keys=${itemKeys},ref=${refKeys},refType=${innerType},refKeys=${innerKeys}`
+  })
+  return parts.length > 0 ? parts.join(' | ') : '(no items)'
 }

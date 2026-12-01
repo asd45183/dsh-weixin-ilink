@@ -12,7 +12,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { createServer } from 'node:http'
 import { saveAccount, loadAccount, listAccountIds, registerAccountId, clearAccount, saveContextToken, loadContextToken, recordConversationInbound, listConversations, activeLine, advanceLine, listLines, setActiveLine, resolveWorkspace } from '../src/state.js'
-import { normalizeInbound, isSessionExpired, isStaleSessionRet } from '../src/transport/ilink.js'
+import { normalizeInbound, describeInboundShape, isSessionExpired, isStaleSessionRet } from '../src/transport/ilink.js'
 import { chunkText, extractMedia, guessMime, sendMediaFiles } from '../src/outbound.js'
 import { aes128EcbDecrypt, aes128EcbEncrypt, assertSafeMediaUrl, buildMediaItem, downloadMedia, mediaAllowlist, paddedSize, parseAesKey } from '../src/media.js'
 import { admission, groupAdmission } from '../src/admission.js'
@@ -27,6 +27,7 @@ import { formatModelList, listModelChoices, resolveModelChoice } from '../src/mo
 import { MAX_TRUST_MS, TrustStore, parseTrustDuration } from '../src/trust.js'
 import { AgentBridge, sessionIdForLine } from '../src/agent-bridge.js'
 import { findSessionDirs, hasSessionFiles, removeSessionDirs } from '../src/session-files.js'
+import { clearMessageCache, lookupMessage, messageCacheSize, rememberInbound, rememberOutbound } from '../src/message-cache.js'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-weixin-ilink-'))
 process.env.DSH_WEIXIN_OWN_STATE_DIR = tmp
@@ -121,6 +122,103 @@ assert.equal(caption.media.length, 1)
 // an item with neither param nor full_url is not downloadable → dropped, and a
 // message with no text + no media still returns null
 assert.equal(normalizeInbound({ from_user_id: 'wxid_a', item_list: [{ type: 2, image_item: { media: {} } }] }, accountId), null)
+
+// --- 引用 (quote) messages ---------------------------------------------------
+// plain message → no quote at all
+assert.equal(dm.quote, null)
+// an empty ref_msg is not a quote
+assert.equal(normalizeInbound({ from_user_id: 'wxid_a', item_list: [{ type: 1, text_item: { text: 'x' }, ref_msg: {} }] }, accountId).quote, null)
+// reply text + the quoted text riding along
+const quoted = normalizeInbound({
+  from_user_id: 'wxid_a',
+  item_list: [{
+    type: 1,
+    text_item: { text: '这条怎么处理？' },
+    ref_msg: { title: '引用了一条消息', msg_id: 'q1', message_item: { type: 1, text_item: { text: '会议纪要初稿已完成。' } } },
+  }],
+}, accountId)
+assert.equal(quoted.text, '这条怎么处理？')
+assert.equal(quoted.quote.kind, 'text')
+assert.equal(quoted.quote.text, '会议纪要初稿已完成。')
+assert.equal(quoted.quote.title, '引用了一条消息')
+assert.equal(quoted.quote.messageId, 'q1')
+// a quote with no reply text is still a message (silence is the bug being fixed)
+const quoteOnly = normalizeInbound({
+  from_user_id: 'wxid_a',
+  item_list: [{ type: 1, ref_msg: { message_item: { type: 1, text_item: { text: '原话' } } } }],
+}, accountId)
+assert.notEqual(quoteOnly, null)
+assert.equal(quoteOnly.text, '')
+assert.equal(quoteOnly.quote.text, '原话')
+// the server may replay only an empty shell: type 0 plus ids, no body
+const shell = normalizeInbound({
+  from_user_id: 'wxid_a',
+  item_list: [{ type: 1, text_item: { text: '看这个' }, ref_msg: { message_item: { type: 0, msg_id: 'q2' } } }],
+}, accountId)
+assert.equal(shell.text, '看这个')
+assert.equal(shell.quote.kind, 'unknown')
+assert.equal(shell.quote.text, '')
+// quoting a picture keeps the kind, so the agent is told what was quoted
+const quotedImage = normalizeInbound({
+  from_user_id: 'wxid_a',
+  item_list: [{ type: 1, text_item: { text: '这张图？' }, ref_msg: { title: '引用了一条消息', message_item: { type: 2, image_item: { media: { encrypt_query_param: 'p9' } } } } }],
+}, accountId)
+assert.equal(quotedImage.quote.kind, 'image')
+// an item with only a quote and nothing else must not vanish
+const bareQuote = normalizeInbound({ from_user_id: 'wxid_a', item_list: [{ ref_msg: { title: '引用了一条消息' } }] }, accountId)
+assert.notEqual(bareQuote, null)
+assert.equal(bareQuote.quote.title, '引用了一条消息')
+// the shape log carries types and keys only — never the message text
+const shape = describeInboundShape({
+  item_list: [{ type: 1, text_item: { text: '不要泄露我' }, ref_msg: { message_item: { type: 0, msg_id: 'q2' } } }],
+})
+assert.ok(shape.includes('type=1'), shape)
+assert.ok(shape.includes('refType=0'), shape)
+assert.ok(!shape.includes('不要泄露我'), shape)
+
+// --- quote resolution from the message cache --------------------------------
+clearMessageCache()
+rememberInbound({ message_id: 'm-1', item_list: [{ type: 1, msg_id: 'i-1', text_item: { text: '原话' } }] })
+assert.equal(lookupMessage('i-1').text, '原话') // the item id a shell points at
+assert.equal(lookupMessage('m-1').text, '原话') // …and the envelope id
+// a bot echo is remembered too: that is how a quoted *reply* is recovered
+rememberInbound({ from_user_id: accountId, message_id: 'm-2', item_list: [{ type: 1, msg_id: 'i-2', text_item: { text: '我回的那句' } }] })
+assert.equal(lookupMessage('m-2').text, '我回的那句')
+assert.equal(lookupMessage('m-2').kind, 'text')
+// quoting a picture keeps the kind even though there is no text
+rememberInbound({ item_list: [{ type: 2, msg_id: 'i-3', image_item: {} }] })
+assert.equal(lookupMessage('i-3').text, '')
+assert.equal(lookupMessage('i-3').kind, 'image')
+// …and a downloadable picture keeps the CDN reference, so the quote can fetch it
+rememberInbound({ item_list: [{ type: 2, msg_id: 'img-1', image_item: { media: { encrypt_query_param: 'p9' }, aeskey: '00112233445566778899aabbccddeeff' } }] })
+const cachedImage = lookupMessage('img-1')
+assert.equal(cachedImage.kind, 'image')
+assert.equal(cachedImage.text, '')
+assert.equal(cachedImage.media.encryptedQueryParam, 'p9')
+assert.equal(cachedImage.media.aesKeyB64, Buffer.from('00112233445566778899aabbccddeeff', 'hex').toString('base64'))
+// a picture the bot sent is remembered by the local file we uploaded
+rememberOutbound('out-1', '', { kind: 'image', path: '/tmp/dsh-quote.png' })
+assert.equal(lookupMessage('out-1').path, '/tmp/dsh-quote.png')
+assert.equal(lookupMessage('out-1').kind, 'image')
+// unknown ids and empty ids are misses, not throws
+assert.equal(lookupMessage('never-seen'), null)
+assert.equal(lookupMessage(''), null)
+// a 19-digit id that lost its tail digits to JSON-number precision still resolves
+rememberInbound({ item_list: [{ type: 1, msg_id: '7533542692921267000', text_item: { text: '长 id' } }] })
+assert.equal(lookupMessage('7533542692921267008').text, '长 id')
+assert.equal(lookupMessage('7533542692921267').text, '长 id')
+// an ambiguous prefix is a miss, not a guess
+rememberInbound({ item_list: [{ type: 1, msg_id: '8888888888881111', text_item: { text: 'a' } }] })
+rememberInbound({ item_list: [{ type: 1, msg_id: '8888888888882222', text_item: { text: 'b' } }] })
+assert.equal(lookupMessage('888888888888'), null)
+// the cache is bounded and evicts oldest-first
+for (let i = 0; i < 2100; i += 1) {
+  rememberInbound({ item_list: [{ type: 1, msg_id: `bulk-${i}`, text_item: { text: `t${i}` } }] })
+}
+assert.ok(messageCacheSize() <= 2000, `cache grew to ${messageCacheSize()}`)
+assert.equal(lookupMessage('bulk-0'), null)
+assert.equal(lookupMessage('bulk-2099').text, 't2099')
+clearMessageCache()
 
 // --- session expiry classification -----------------------------------------
 assert.equal(isSessionExpired({}, -14, undefined), true)

@@ -365,19 +365,81 @@ export class AgentBridge {
     const tryResume = async (id) => {
       try {
         return await agents.resume({ resumeSessionId: id, ...(agentOptions ? { agentOptions } : {}), setup })
-      } catch {
+      } catch (error) {
+        // Swallowing this made every resume failure indistinguishable from
+        // "no history on disk", which hid a held session lease for hours.
+        this.errLog(`resume ${safeId(id)} failed: ${String(error?.message ?? error)}`)
         return undefined
       }
     }
     // 1) this account's own session, 2) the pre-multi-account id (history
-    // migration), 3) a fresh session.
+    // migration), 3) an agent a replaced instance still holds, 4) a fresh
+    // session.
     let handle = await tryResume(sessionId)
     let resumed = handle !== undefined
     if (handle === undefined && line === 0 && legacyId !== sessionId) {
       handle = await tryResume(legacyId)
       resumed = handle !== undefined
     }
-    handle ??= await agents.create({ sessionId, meta: { cwd: this.cwd }, ...(agentOptions ? { agentOptions } : {}), setup })
+    if (handle === undefined) {
+      // A replaced plugin instance can leave its agent alive while it still
+      // holds the session's write handle, so resume and create both refuse and
+      // every message fails. The id space is ours (`weixin-<conv>--<line>`), so
+      // adopt that live agent: delivering into it is what the next turn would
+      // have done anyway.
+      const live = agents.get?.(sessionId)
+      if (live !== undefined) {
+        // FiberState.ACTIVE is 2 in the compiled cordis runtime. A disposed
+        // fiber whose agent survived is a zombie: it holds the write handle but
+        // cannot start a turn, and only a host restart releases it — say so
+        // instead of reporting a mystery failure.
+        const fiberState = live.ctx?.fiber?.state
+        if (fiberState !== undefined && fiberState !== 2) {
+          this.errLog(`session ${safeId(sessionId)} is held by a dead agent (fiber state=${String(fiberState)}); restart DSH web to release it`)
+        } else {
+          this.log(`adopting the live agent still holding session ${safeId(sessionId)}`)
+          let disposed = false
+          handle = {
+            agent: live,
+            dispose: async () => {
+              if (disposed) return
+              disposed = true
+              try {
+                await live.ctx?.fiber?.dispose?.()
+              } catch (error) {
+                this.errLog(`adopted session dispose failed: ${String(error)}`)
+              }
+            },
+          }
+          resumed = true
+        }
+      }
+    }
+    if (handle === undefined) {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          handle = await agents.create({ sessionId, meta: { cwd: this.cwd }, ...(agentOptions ? { agentOptions } : {}), setup })
+          break
+        } catch (error) {
+          // A teardown that started just before this message (plugin reload, a
+          // previous instance) still holds the session's write lease for a
+          // moment. Retry, re-trying the resume first, instead of dropping the
+          // message into silence.
+          if (attempt >= 2 || !/already|owned|lease|in use/i.test(String(error?.message ?? error))) throw error
+          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
+          const retried = await tryResume(sessionId)
+          if (retried !== undefined) {
+            handle = retried
+            resumed = true
+            break
+          }
+          // Name the live agents when the session cannot be opened again: the
+          // id in this list that matches ours is the handle still holding it.
+          const live = (agents.list?.() ?? []).map((agent) => String(agent?.session?.id ?? agent?.id ?? '?'))
+          this.errLog(`session ${safeId(sessionId)} not openable; live agents: ${live.map(safeId).join(',') || '(none)'}`)
+        }
+      }
+    }
     const record = { handle, agent: handle.agent, busy: Promise.resolve() }
     this.sessions.set(key, record)
     this.bySession.set(String(handle.agent.session.id), { accountId, conversationId, line })

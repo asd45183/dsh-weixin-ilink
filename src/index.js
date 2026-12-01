@@ -24,6 +24,7 @@ import path from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { admission, groupAdmission } from './admission.js'
 import { HELP_TEXT, isMentioned, parseCommand, workspaceReply } from './commands.js'
+import { lookupMessage, messageCacheSize, rememberInbound } from './message-cache.js'
 import {
   ILINK_BASE_URL,
   CDN_BASE_URL,
@@ -33,6 +34,7 @@ import {
   TYPING_START,
   TYPING_STOP,
   normalizeInbound,
+  describeInboundShape,
   isSessionExpired,
   MAX_CONSECUTIVE_FAILURES,
   RETRY_DELAY_MS,
@@ -130,9 +132,15 @@ const REJECT_WORDS = new Set(['n', 'no', 'reject', '拒绝', '不同意', '否']
  * @param {z.infer<typeof Config>} config
  */
 export function apply(ctx, config) {
+  // `ctx.logger` is not exported by every host composition, and a channel that
+  // fails silently is worse than one that fails loudly: warnings and errors
+  // always also go to stderr (the journal), not only to ctx.logger.
+  const toStderr = (tag, line) => {
+    try { console.error(`[dsh-weixin-ilink:${tag}] ${line}`) } catch { /* console replaced by the host */ }
+  }
   const log = (line) => ctx.logger?.info?.(`dsh-weixin-ilink: ${line}`)
-  const warn = (line) => ctx.logger?.warn?.(`dsh-weixin-ilink: ${line}`)
-  const errLog = (line) => ctx.logger?.error?.(`dsh-weixin-ilink: ${line}`)
+  const warn = (line) => { ctx.logger?.warn?.(`dsh-weixin-ilink: ${line}`); toStderr('warn', line) }
+  const errLog = (line) => { ctx.logger?.error?.(`dsh-weixin-ilink: ${line}`); toStderr('error', line) }
 
   // 设置页保存的覆盖项优先于 cordis 配置；在白名单/开关上立即生效。
   applyOverrides(config)
@@ -734,12 +742,16 @@ export function apply(ctx, config) {
         stateRoot, proactiveScheduler, runCommand,
       })
     }
-    return () => {
+    // Cordis awaits async disposers, so the sessions this instance owns are
+    // released before the replacement instance starts. With a fire-and-forget
+    // dispose the next instance resumed a session whose write lease was still
+    // held, which surfaced as a silently dead chat after every reload.
+    return async () => {
       running = false
       abort.abort()
       proactiveScheduler.stop()
-      void bridge.dispose()
-      void settingsBinding.dispose()
+      await bridge.dispose()
+      await settingsBinding.dispose()
     }
   })
 }
@@ -791,8 +803,54 @@ async function runAccount({ ctx, config, accountId, account, state, bridge, abor
       saveSyncBuf(accountId, syncBuf)
     }
     for (const raw of Array.isArray(resp.msgs) ? resp.msgs : []) {
+      // Remember every message by its wire ids before anything can drop it —
+      // the bot's own echoes included, since a 引用 can point at what we sent.
+      rememberInbound(raw)
       const msg = normalizeInbound(raw, accountId)
       if (msg === null) continue
+      // The server replays only an empty shell for the quoted item, so recover
+      // the original from the message we saw ourselves.
+      let quoteUnresolved = false
+      if (msg.quote !== null && msg.quote !== undefined && msg.quote.text === '') {
+        const cached = lookupMessage(msg.quote.messageId)
+        if (cached !== null) {
+          msg.quote.text = cached.text
+          msg.quote.kind = cached.kind
+          // A quoted picture travels as a media reference and rides the normal
+          // download path; one we sent ourselves is already on disk.
+          if (cached.media !== undefined && cached.media !== null) {
+            msg.media.push(cached.media)
+            msg.quote.attached = true
+          }
+          if (typeof cached.path === 'string' && cached.path !== '') {
+            msg.quote.path = cached.path
+            msg.quote.attached = true
+          }
+          log(`quote resolved from cache id=${safeId(msg.quote.messageId)} kind=${cached.kind}`)
+        } else if (msg.media.length > 0) {
+          // Quoting a picture makes the client re-send that picture as a real
+          // image item, so the empty shell costs nothing: the attachment is
+          // already in this message. Saying otherwise confuses the agent into
+          // reporting "看不到".
+          msg.quote.attached = true
+        } else {
+          quoteUnresolved = true
+        }
+      }
+      // A quote the server replayed without its body is recoverable only as a
+      // placeholder; record the wire shape (types and keys, never text) so a
+      // protocol change is diagnosable from the log instead of from silence.
+      if (quoteUnresolved) {
+        // Log the exact id, its wire type, and the ids the shell carries: a
+        // 19-digit id that arrives as a JSON number loses precision, and the
+        // only way to prove that is to see both spellings side by side.
+        const refItem = (Array.isArray(raw?.item_list) ? raw.item_list : []).find((item) => item?.ref_msg !== undefined)
+        const ref = refItem?.ref_msg
+        const inner = ref?.message_item
+        warn(`quote unresolved id=${JSON.stringify(msg.quote.messageId)} type=${typeof msg.quote.messageId} `
+          + `ref=${JSON.stringify({ msg_id: ref?.msg_id ?? null, inner_msg_id: inner?.msg_id ?? null, inner_type: inner?.type ?? null })} `
+          + `cache=${messageCacheSize()} shape: ${describeInboundShape(raw)}`)
+      }
       // Admission/group gate runs before approvals, /cancel and local commands:
       // otherwise a non-allowlisted sender could cancel, approve or toggle
       // account-wide settings without ever driving an agent turn.
@@ -837,7 +895,10 @@ async function runAccount({ ctx, config, accountId, account, state, bridge, abor
         continue
       }
 
+      // Never `void` this: a rejection here used to disappear, leaving the
+      // operator with a silent chat and nothing in the log to explain it.
       void handleInbound({ ctx, config, account, accountId, bridge, msg, log, warn, errLog, sendTo, stateRoot, proactiveScheduler })
+        .catch((error) => errLog(`handleInbound failed conv=${safeId(msg.conversationId)}: ${String(error?.stack ?? error)}`))
     }
   }
   log(`poll loop stopped for account ${accountId}`)
@@ -913,6 +974,24 @@ async function materializeInboundMedia({ config, msg, warn }) {
 
 const KIND_LABELS = { image: '图片', file: '文件', voice: '语音', video: '视频' }
 
+/**
+ * One context section for a 引用 (quoted) message, or '' for a plain one.
+ * The server does not always replay the quoted body: when only the client's
+ * summary survives, say so instead of pretending the user sent nothing.
+ */
+function quoteBlock(quote) {
+  if (quote === null || quote === undefined) return ''
+  const body = String(quote.text ?? '').trim()
+  const title = String(quote.title ?? '').trim()
+  const kindLabel = quote.kind === 'text' || quote.kind === 'unknown' ? '' : (KIND_LABELS[quote.kind] ?? '')
+  const lines = []
+  if (body !== '') lines.push(body)
+  else if (kindLabel !== '') lines.push(quote.attached === true ? `（引用的是${kindLabel}，已随本条消息附上）` : `（引用的是${kindLabel}，原文没有随引用下发）`)
+  if (title !== '' && title !== body) lines.push(`摘要：${title}`)
+  if (lines.length === 0) lines.push('（对方引用了一条消息，但平台没有回传被引用的原文）')
+  return `用户这条消息引用了一条历史消息，被引用的内容是：\n> ${lines.join('\n> ')}`
+}
+
 /** Magic-byte extension sniff (the CDN sends no useful content-type). */
 function sniffExtension(data) {
   if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return '.png'
@@ -977,7 +1056,7 @@ async function handleInbound({ ctx, config, account, accountId, bridge, msg, log
     }
   }
   try { recordRecentSender(accountId, msg.senderId, msg.isGroup === true) } catch {}
-  log(`inbound from=${safeId(msg.senderId)} conv=${safeId(msg.conversationId)} len=${msg.text.length} media=${msg.media?.length ?? 0}`)
+  log(`inbound from=${safeId(msg.senderId)} conv=${safeId(msg.conversationId)} len=${msg.text.length} media=${msg.media?.length ?? 0} quote=${msg.quote ? 1 : 0}`)
   const bond = recordConversationInbound(accountId, msg.conversationId, Date.now(), msg.isGroup === true)
   proactiveScheduler?.noteInbound(accountId)
   const modes = readPersonaStore(stateRoot, { warn })
@@ -1000,6 +1079,12 @@ async function handleInbound({ ctx, config, account, accountId, bridge, msg, log
     if (file.error !== undefined) return `[附件下载失败:${KIND_LABELS[file.kind] ?? file.kind}] ${file.error}`
     return `[附件 ${KIND_LABELS[file.kind] ?? file.kind}] ${file.path} (${file.bytes} bytes)`
   })
+  // A quoted picture the bot sent itself comes back from disk, not the CDN.
+  if (typeof msg.quote?.path === 'string' && msg.quote.path !== '') {
+    attachmentLines.unshift(fs.existsSync(msg.quote.path)
+      ? `[引用的${KIND_LABELS[msg.quote.kind] ?? '图片'}] ${msg.quote.path}`
+      : `[引用的文件已不在本地] ${msg.quote.path}`)
+  }
   if (config.mediaEnabled === false && (msg.media?.length ?? 0) > 0) {
     attachmentLines.push('[附件] 媒体功能已禁用,未下载')
   }
@@ -1012,12 +1097,14 @@ async function handleInbound({ ctx, config, account, accountId, bridge, msg, log
     { name: 'weixin-persona', text: personaBlock },
     { name: 'weixin-style', text: styleBlock },
     { name: 'weixin-life', text: lifeBlockText },
+    { name: 'weixin-quote', text: quoteBlock(msg.quote) },
     { name: 'weixin-attachments', text: attachmentLines.join('\n') },
     { name: 'weixin-media-hint', text: mediaHint },
   ].filter((section) => section.text !== '')
+  const quoted = msg.quote !== null && msg.quote !== undefined
   const userText = msg.text.trim() !== ''
     ? msg.text
-    : (attachmentLines.length > 0 ? '（附件）' : '（空消息）')
+    : (attachmentLines.length > 0 ? '（附件）' : (quoted ? '（引用了一条消息）' : '（空消息）'))
 
   // Cosmetic typing indicator + a single "still working" note for long turns.
   const typingUser = msg.senderId
@@ -1035,7 +1122,14 @@ async function handleInbound({ ctx, config, account, accountId, bridge, msg, log
   try {
     reply = await bridge.deliver({ accountId, conversationId: msg.conversationId, text: userText, contextSections })
   } catch (error) {
-    errLog(`agent delivery failed: ${String(error)}`)
+    errLog(`agent delivery failed: ${String(error?.stack ?? error)}`)
+    // Silence is the worst outcome: the operator cannot tell a dropped message
+    // from a slow turn. Report the failure back into the chat itself.
+    try {
+      await sendTo(accountId, msg.conversationId, `⚠️ 这轮没跑起来：${String(error?.message ?? error).slice(0, 200)}`)
+    } catch (sendError) {
+      errLog(`delivery failure notice not sent: ${String(sendError)}`)
+    }
     return
   } finally {
     clearTimeout(progressTimer)
@@ -1104,13 +1198,16 @@ async function handleInbound({ ctx, config, account, accountId, bridge, msg, log
   }
 }
 
-/** Dedupe signature: text + the media references (two bare images are distinct). */
+/** Dedupe signature: text + the media references (two bare images are distinct) + the quote. */
 function fingerprint(msg) {
   const mediaKey = (msg.media ?? [])
     .map((ref) => `${ref.kind}:${ref.encryptedQueryParam || ref.fullUrl}`)
     .sort()
     .join('|')
-  return createHash('md5').update(`${msg.senderId}\0${msg.conversationId}\0${msg.text}\0${mediaKey}`).digest('hex')
+  const quoteKey = msg.quote === null || msg.quote === undefined
+    ? ''
+    : `${msg.quote.messageId}:${msg.quote.text}:${msg.quote.title}`
+  return createHash('md5').update(`${msg.senderId}\0${msg.conversationId}\0${msg.text}\0${mediaKey}\0${quoteKey}`).digest('hex')
 }
 
 function isDuplicate(dedup, msg) {
