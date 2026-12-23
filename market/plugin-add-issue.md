@@ -21,7 +21,7 @@ and launchd-friendly proactive messages.
 **补充信息 / Additional details**
 
 - License: MIT
-- `engines.dsh`: `>=0.2.1-alpha.4 <0.3.0`
+- `engines.dsh`: `>=0.2.1-alpha.4 <0.3.0 || >=0.4.0-alpha.1 <0.4.1-0`
 - Declares `dsh.bundle.patch`; `cordis.patch.yml` ships in the npm package.
 - No secrets in the package; tokens are written at runtime to
   `~/.dsh/weixin-own` with `0600`.

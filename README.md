@@ -22,7 +22,7 @@
 | 项 | 要求 |
 | --- | --- |
 | Node.js | ≥ 22.13 |
-| DSH | `>=0.2.1-alpha.4 <0.3.0`（以 `package.json` 的 `engines.dsh` 为准） |
+| DSH | `>=0.2.1-alpha.4 <0.3.0 || >=0.4.0-alpha.1 <0.4.1-0`（以 `package.json` 的 `engines.dsh` 为准） |
 | 系统 | macOS / Linux；Windows 未验证 |
 | 账号 | 建议使用个人微信小号，主号有被封风险 |
 
